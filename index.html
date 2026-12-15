@@ -109,7 +109,7 @@ button.row:active{background:#EFDFB5}
 .empty b{display:block;color:#4A1A22;font:700 19px var(--f-serif);margin-bottom:4px}
 .empty .btn{margin-top:14px}
 .loading{padding:60px 0;text-align:center;color:var(--label)}
-.locked #nav,.locked .appbar .icon{display:none}
+.locked #nav,.locked .appbar a.icon{display:none}
 .note{background:var(--warn-soft);color:var(--warn);border:1px solid #D9BD7A;border-radius:10px;padding:8px 12px;font-size:13px;margin-bottom:12px}
 .kv{display:grid;grid-template-columns:1fr auto;gap:6px 12px;font-size:14px}
 .kv dt{color:var(--muted)}.kv dd{margin:0;text-align:right;font-weight:600;overflow-wrap:anywhere}
@@ -141,7 +141,7 @@ textarea{min-height:70px;resize:vertical}
 @media (prefers-reduced-motion:no-preference){.panel{animation:up .22s ease-out}@keyframes up{from{transform:translateY(40px);opacity:.4}}}
 </style>
 
-<div class="appbar"><span></span><b>Azi&amp;CO Home</b><a class="icon" href="#setup" aria-label="Настройки"><svg class="ic" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg></a></div>
+<div class="appbar"><button class="icon rf" type="button" data-act="refresh" aria-label="Обновить программу" style="justify-self:start"><svg class="ic" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.7-6"/><path d="M20 3.8V9h-5.2"/></svg></button><b>Azi&amp;CO Home</b><a class="icon" href="#setup" aria-label="Настройки"><svg class="ic" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg></a></div>
 <div class="shell">
   <nav class="nav" id="nav" aria-label="Разделы"></nav>
   <div class="main">
@@ -527,7 +527,7 @@ function setupView(){
     <div class="f2"><button class="btn" data-act="bk-copy" type="button">Скопировать копию</button><button class="btn" data-act="bk-restore" type="button">Восстановить из копии</button></div>
     <textarea id="bk-text" rows="4" placeholder="Сюда вставьте копию, чтобы восстановить данные" style="width:100%;box-sizing:border-box"></textarea>
     ${hasDemo?`<button class="btn bad" data-act="demo-off">Удалить примеры</button>`:`<button class="btn" data-act="demo">Добавить примеры данных</button>`}</div>
-  <div class="card"><h3>Журнал событий</h3><p class="sub" style="margin:0 0 10px">Что записано и с какого устройства.</p><a class="btn" href="#log">Открыть журнал</a></div>
+  <div class="card"><h3>Журнал событий</h3><p class="sub" style="margin:0 0 10px">Что записано и с какого устройства.</p><a class="btn" href="#log">Открыть журнал</a><p class="sub" style="margin:10px 0 0">Версия программы: ${VERSION}</p></div>
   <div class="card"><h3>Как считается прибыль</h3><p class="sub" style="margin:0">Себестоимость штуки = (цена товара + вес × цена логистики за кг из закупа) × курс, делённая на количество. Для остатка берётся средняя по всем закупам товара. Чистая прибыль = выручка − себестоимость проданного − аренда − прочие расходы. Выручка идёт по дате продажи, даже если часть денег в долге.</p></div></div>`;
 }
 
@@ -750,6 +750,7 @@ async function demoOff(){
 /* ---------- events ---------- */
 const ACTS={
   close:()=>closeSheet(),
+  refresh:()=>reloadApp(),
   period:b=>{S.period=b.dataset.p;render()},
   sfilter:b=>{S.saleFilter=b.dataset.f;render()},
   'new-buy':()=>buyForm(),'edit-buy':b=>buyForm(b.dataset.id),
@@ -808,6 +809,18 @@ async function saveSet(){
   await safe(async()=>{await saveSettings();toast('Настройки сохранены');render()});
 }
 window.addEventListener('hashchange',()=>{closeSheet();render();window.scrollTo(0,0)});
+const VERSION='2026-12-16.4';
+async function reloadApp(){
+  if(navigator.onLine===false){toast('Нет интернета: обновить нельзя. Программа работает по сохранённым данным');return}
+  toast('Обновляю…');
+  try{
+    const r=await fetch('index.html',{cache:'reload'});
+    if(!r.ok)throw new Error('http '+r.status);
+    await Promise.all(['firebase-config.js','manifest.json','sw.js'].map(u=>fetch(u,{cache:'reload'}).catch(()=>{})));
+    try{const reg=await navigator.serviceWorker.getRegistration();if(reg)await reg.update()}catch(e){}
+  }catch(e){toast('Не удалось обновить. Проверьте интернет');return}
+  location.reload();
+}
 let arBusy=false;
 async function autoRate(){
   if(arBusy||S.locked)return;arBusy=true;
