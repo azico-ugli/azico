@@ -173,7 +173,7 @@ const key=s=>String(s||'').trim().toLowerCase();
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
 const CAT={rug:'Коврики и дорожки',home:'Постель, халаты, скатерти и др.'};
 const EXP_CATS=['Прочее','Таможня','Доставка по Бишкеку','Упаковка','Транспорт','Зарплата','Реклама'];
-const DEFAULTS={rate:87.45,tarRug:1.3,tarHome:1.5,rent:16000,rentStart:today().slice(0,7)};
+const DEFAULTS={rate:87.45,tarRug:1.3,tarHome:1.5,rent:16000,rentStart:'2026-12'};
 const COLS=['purchases','sales','clients','expenses','rates'];
 const S={data:{purchases:[],sales:[],clients:[],expenses:[],rates:[]},settings:{...DEFAULTS},ready:false,period:'month',saleFilter:'all',cloud:false,stale:false};
 let DB=null;
