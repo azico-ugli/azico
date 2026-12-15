@@ -174,8 +174,8 @@ const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
 const CAT={rug:'Коврики и дорожки',home:'Постель, халаты, скатерти и др.'};
 const EXP_CATS=['Прочее','Таможня','Доставка по Бишкеку','Упаковка','Транспорт','Зарплата','Реклама'];
 const DEFAULTS={rate:87.45,tarRug:1.3,tarHome:1.5,rent:16000,rentStart:'2026-12'};
-const COLS=['purchases','sales','clients','expenses','rates'];
-const S={data:{purchases:[],sales:[],clients:[],expenses:[],rates:[]},settings:{...DEFAULTS},ready:false,period:'month',saleFilter:'all',cloud:false,stale:false};
+const COLS=['purchases','sales','clients','expenses','rates','log'];
+const S={data:{purchases:[],sales:[],clients:[],expenses:[],rates:[],log:[]},settings:{...DEFAULTS},ready:false,period:'month',saleFilter:'all',cloud:false,stale:false};
 let DB=null;
 
 /* ---------- storage: cloud db when available, browser storage otherwise ---------- */
@@ -197,6 +197,14 @@ async function put(col,obj){
 async function del(col,id){
   S.data[col]=S.data[col].filter(x=>x.id!==id);
   if(DB)fire(DB.collection(col).doc(id).delete());else lsSave();
+}
+const DEVICE=(()=>{const u=navigator.userAgent||'';if(/iPhone/.test(u))return'iPhone';if(/iPad/.test(u)||(/Macintosh/.test(u)&&navigator.maxTouchPoints>1))return'iPad';if(/Android/.test(u))return'Android';return'Компьютер'})();
+async function addLog(text){
+  try{
+    await put('log',{date:today(),time:new Date().toTimeString().slice(0,5),text,device:DEVICE});
+    const L=S.data.log;
+    if(L.length>300){const old=[...L].sort((a,b)=>(a.ts||0)-(b.ts||0)).slice(0,L.length-300);for(const x of old)await del('log',x.id)}
+  }catch(e){}
 }
 async function saveSettings(){if(DB)fire(DB.doc('settings/main').set(clean(S.settings)));else lsSave()}
 function pushAll(data,settings){
@@ -355,7 +363,7 @@ function armed(b,fn){
 const safe=async fn=>{try{await fn()}catch(e){toast('Не удалось сохранить. Проверьте соединение и повторьте.')}};
 
 /* ---------- views ---------- */
-const VIEWS={home,sales:salesView,buy:buyView,logistics:logisticsView,stock:stockView,clients:clientsView,expenses:expensesView,setup:setupView};
+const VIEWS={log:logView,home,sales:salesView,buy:buyView,logistics:logisticsView,stock:stockView,clients:clientsView,expenses:expensesView,setup:setupView};
 
 function home(){
   const k=S.period==='month'?monthKey(0):S.period==='prev'?monthKey(-1):null;
@@ -381,6 +389,7 @@ function home(){
       <div class="tile"><div class="l">Из них логистика</div><div class="v num">${kgs(c.log)}</div></div>
       <div class="tile"><div class="l">Аренда и расходы</div><div class="v num">${kgs(c.exp+c.rent)}</div></div>
     </div>
+    ${remindersHtml()}
     <div class="two">
       <div class="card"><h3>Долги клиентов: <span class="${debtAll>0?'neg':''} num">${kgs(debtAll)}</span></h3>
         ${debts.length?`<div class="list">${debts.slice(0,5).map(x=>`<button class="row" data-act="client" data-id="${x.c.id}"><div><div class="t">${esc(x.c.name)}</div><div class="d">${esc(x.c.phone||'телефон не указан')}</div></div><div class="r neg num">${kgs(x.d)}</div></button>`).join('')}</div>`:'<p class="mut" style="margin:0">Долгов нет.</p>'}
@@ -393,8 +402,45 @@ function home(){
       ${months.map(m=>`<div class="bar"><span>${monthName(m.k).split(' ')[0].slice(0,3)}</span><div class="tr"><i style="width:${Math.max(m.revenue/mx*100,m.revenue>0?2:0)}%"></i></div><span class="num ${m.net<0?'neg':m.net>0?'pos':'mut'}" title="Чистая прибыль">${m.net>0?'+':''}${nf.format(Math.round(m.net))}</span></div>`).join('')}
       <p class="sub" style="margin-top:8px">Полоса: выручка за месяц. Число справа: чистая прибыль в сомах, с вычетом аренды и расходов.</p>
     </div>
+    ${recentLogHtml()}
     ${c.rent||c.exp?`<div class="card"><h3>Расходы за период</h3><dl class="kv"><dt>Аренда склада</dt><dd class="num">${kgs(c.rent)}</dd><dt>Прочие расходы</dt><dd class="num">${kgs(c.exp)}</dd></dl></div>`:''}
   </div>`;
+}
+
+function remindersHtml(){
+  const t=today(),list=[];
+  for(const s of S.data.sales){
+    const d=saleDebt(s);if(d<=0.5)continue;
+    const cl=clientOf(s.clientId);
+    let when='',rank=0;
+    if(s.due){
+      const diff=dayDiff(s.due);
+      if(diff>0){when='просрочено на '+diff+' дн.';rank=1000+diff}
+      else if(diff===0){when='срок оплаты сегодня';rank=500}
+      else if(diff>=-3){when='срок через '+(-diff)+' дн.';rank=100-(-diff)}
+      else continue;
+    }else{
+      const age=dayDiff(s.date);
+      if(age>=7){when='в долг уже '+age+' дн., срок не указан';rank=age}else continue;
+    }
+    list.push({s,cl,d,when,rank});
+  }
+  if(!list.length)return '';
+  list.sort((a,b)=>b.rank-a.rank);
+  return `<div class="card"><h3>Напомнить клиентам</h3><div class="list">${list.slice(0,6).map(x=>`<button class="row" data-act="sale" data-id="${x.s.id}"><div><div class="t">${esc(x.cl?x.cl.name:'Без клиента')}</div><div class="d ${x.rank>=500?'neg':''}">${x.when}${x.cl&&x.cl.phone?' · '+esc(x.cl.phone):''}</div></div><div class="r neg num">${kgs(x.d)}</div></button>`).join('')}</div></div>`;
+}
+const byTs=(a,b)=>(b.ts||0)-(a.ts||0);
+function recentLogHtml(){
+  const L=[...S.data.log].sort(byTs);
+  if(!L.length)return '';
+  return `<div class="card"><h3>Последние события</h3><div class="list">${L.slice(0,5).map(logRow).join('')}</div><p style="margin:10px 0 0"><a class="btn sm" href="#log">Весь журнал</a></p></div>`;
+}
+const logRow=e=>`<div class="row"><div><div class="t">${esc(e.text)}</div><div class="d">${fdate(e.date)} ${esc(e.time||'')} · ${esc(e.device||'')}</div></div></div>`;
+function logView(){
+  const L=[...S.data.log].sort(byTs);
+  return head('Журнал','Что и когда записано и с какого устройства')+
+  (L.length?`<div class="list">${L.map(logRow).join('')}</div><p class="sub" style="margin-top:10px">Хранятся последние 300 записей.</p>`
+  :empty('Журнал пуст','Здесь будут появляться закупы, продажи, оплаты и расходы с временем и названием устройства.'));
 }
 
 function salesView(){
@@ -481,6 +527,7 @@ function setupView(){
     <div class="f2"><button class="btn" data-act="bk-copy" type="button">Скопировать копию</button><button class="btn" data-act="bk-restore" type="button">Восстановить из копии</button></div>
     <textarea id="bk-text" rows="4" placeholder="Сюда вставьте копию, чтобы восстановить данные" style="width:100%;box-sizing:border-box"></textarea>
     ${hasDemo?`<button class="btn bad" data-act="demo-off">Удалить примеры</button>`:`<button class="btn" data-act="demo">Добавить примеры данных</button>`}</div>
+  <div class="card"><h3>Журнал событий</h3><p class="sub" style="margin:0 0 10px">Что записано и с какого устройства.</p><a class="btn" href="#log">Открыть журнал</a></div>
   <div class="card"><h3>Как считается прибыль</h3><p class="sub" style="margin:0">Себестоимость штуки = (цена товара + вес × цена логистики за кг из закупа) × курс, делённая на количество. Для остатка берётся средняя по всем закупам товара. Чистая прибыль = выручка − себестоимость проданного − аренда − прочие расходы. Выручка идёт по дате продажи, даже если часть денег в долге.</p></div></div>`;
 }
 
@@ -535,6 +582,7 @@ async function saveBuy(form){
   const id=form.dataset.id||null,old=id?S.data.purchases.find(x=>x.id===id):null;
   await safe(async()=>{
     await put('purchases',{...(old||{}),id:id||undefined,date:$('#b-date').value||today(),product:name,supplier:$('#b-sup').value.trim(),cat:$('#b-cat').value,qty:v.qty,weightKg:v.kg,priceUsd:v.pr,tar:v.tar,rate:v.rate,goodsUsd:v.goods,logUsd:v.log,totalUsd:v.tot,totalKgs:v.totKgs,unitCostKgs:v.unit});
+    addLog((id?'Изменён закуп: ':'Закуп: ')+name+', '+v.qty+' шт, '+usd(v.tot));
     closeSheet();toast('Закуп сохранён');render();
   });
 }
@@ -608,7 +656,8 @@ async function saveSale(form){
     if(clientId==='__new'){const c=await put('clients',{name:$('#nc-name').value.trim(),phone:$('#nc-phone').value.trim(),address:$('#nc-addr').value.trim(),note:''});clientId=c.id}
     const date=$('#s-date').value||today();
     const payments=old?old.payments||[]:(paid>0?[{id:uid(),date,amount:paid}]:[]);
-    await put('sales',{...(old||{}),id:id||undefined,date,clientId:clientId||'',items,payments,note:$('#s-note').value.trim(),due:old?old.due||'':($('#s-due')?.value||'')});
+    const rec=await put('sales',{...(old||{}),id:id||undefined,date,clientId:clientId||'',items,payments,note:$('#s-note').value.trim(),due:old?old.due||'':($('#s-due')?.value||'')});
+    {const cl=clientOf(rec.clientId),d=saleDebt(rec);addLog((id?'Изменена продажа: ':'Продажа: ')+(cl?cl.name:'без клиента')+', '+kgs(saleTotal(rec))+(d>0.5?', долг '+kgs(d):''))}
     closeSheet();toast('Продажа сохранена');render();
   });
 }
@@ -629,7 +678,7 @@ async function savePay(form){
   const s=S.data.sales.find(x=>x.id===form.dataset.id),amt=num($('#p-amt').value),err=$('#p-err');
   if(amt<=0)return err.textContent='Укажите сумму оплаты.';
   if(amt>saleDebt(s)+0.5)return err.textContent='Оплата больше долга ('+kgs(saleDebt(s))+').';
-  await safe(async()=>{await put('sales',{...s,payments:[...(s.payments||[]),{id:uid(),date:$('#p-date').value||today(),amount:amt}]});toast('Оплата записана');saleDetail(s.id);render()});
+  await safe(async()=>{await put('sales',{...s,payments:[...(s.payments||[]),{id:uid(),date:$('#p-date').value||today(),amount:amt}]});{const cl=clientOf(s.clientId);addLog('Оплата долга: '+(cl?cl.name:'без клиента')+', '+kgs(amt))}toast('Оплата записана');saleDetail(s.id);render()});
 }
 
 /* ---------- forms: client, expense, settings ---------- */
@@ -645,7 +694,7 @@ function clientForm(id){
 async function saveClient(form){
   const name=$('#c-name').value.trim();if(!name)return $('#c-err').textContent='Введите имя.';
   const id=form.dataset.id||null,old=id?clientOf(id):{};
-  await safe(async()=>{await put('clients',{...old,id:id||undefined,name,phone:$('#c-phone').value.trim(),address:$('#c-addr').value.trim(),note:$('#c-note').value.trim()});closeSheet();toast('Клиент сохранён');render()});
+  await safe(async()=>{await put('clients',{...old,id:id||undefined,name,phone:$('#c-phone').value.trim(),address:$('#c-addr').value.trim(),note:$('#c-note').value.trim()});if(!id)addLog('Новый клиент: '+name);closeSheet();toast('Клиент сохранён');render()});
 }
 function clientDetail(id){
   const c=clientOf(id);if(!c)return;
@@ -669,7 +718,7 @@ function expForm(id,cat){
 async function saveExp(form){
   const amt=num($('#e-amt').value);if(amt<=0)return $('#e-err').textContent='Укажите сумму.';
   const id=form.dataset.id||null,old=id?S.data.expenses.find(x=>x.id===id):{};
-  await safe(async()=>{await put('expenses',{...old,id:id||undefined,date:$('#e-date').value||today(),cat:$('#e-cat').value,amount:amt,note:$('#e-note').value.trim()});closeSheet();toast('Расход сохранён');render()});
+  await safe(async()=>{await put('expenses',{...old,id:id||undefined,date:$('#e-date').value||today(),cat:$('#e-cat').value,amount:amt,note:$('#e-note').value.trim()});addLog((id?'Изменён расход: ':'Расход: ')+$('#e-cat').value+', '+kgs(amt));closeSheet();toast('Расход сохранён');render()});
 }
 
 /* ---------- demo data ---------- */
@@ -704,19 +753,19 @@ const ACTS={
   period:b=>{S.period=b.dataset.p;render()},
   sfilter:b=>{S.saleFilter=b.dataset.f;render()},
   'new-buy':()=>buyForm(),'edit-buy':b=>buyForm(b.dataset.id),
-  'del-buy':b=>armed(b,()=>safe(async()=>{await del('purchases',b.dataset.id);closeSheet();toast('Закуп удалён');render()})),
+  'del-buy':b=>armed(b,()=>safe(async()=>{const o=S.data.purchases.find(x=>x.id===b.dataset.id);await del('purchases',b.dataset.id);if(o)addLog('Удалён закуп: '+o.product);closeSheet();toast('Закуп удалён');render()})),
   'new-sale':()=>{if(!S.data.purchases.length){toast('Сначала запишите закуп, чтобы товар был на складе');return}saleForm()},
   'new-sale-for':b=>{if(!S.data.purchases.length){toast('Сначала запишите закуп');return}saleForm(null,b.dataset.id)},
   sale:b=>saleDetail(b.dataset.id),'edit-sale':b=>saleForm(b.dataset.id),
-  'del-sale':b=>armed(b,()=>safe(async()=>{await del('sales',b.dataset.id);closeSheet();toast('Продажа удалена');render()})),
+  'del-sale':b=>armed(b,()=>safe(async()=>{const o=S.data.sales.find(x=>x.id===b.dataset.id);await del('sales',b.dataset.id);if(o){const cl=clientOf(o.clientId);addLog('Удалена продажа: '+(cl?cl.name:'без клиента')+', '+kgs(saleTotal(o)))}closeSheet();toast('Продажа удалена');render()})),
   'del-pay':b=>armed(b,()=>safe(async()=>{const s=S.data.sales.find(x=>x.id===b.dataset.id);await put('sales',{...s,payments:s.payments.filter(p=>p.id!==b.dataset.pid)});saleDetail(s.id);render()})),
   'add-line':()=>{$('#lines').insertAdjacentHTML('beforeend',lineHtml(SALE_ST,{}));sellCalc()},
   'rm-line':b=>{if($$('#lines .line').length>1){b.closest('.line').remove();sellCalc()}},
   pay:b=>{S_PAY=b.dataset.k;$$('#s-pay button').forEach(x=>x.setAttribute('aria-pressed',x===b));$('#s-paidw').hidden=S_PAY!=='partial';$('#s-duew').hidden=S_PAY==='cash'},
   'new-client':()=>clientForm(),'edit-client':b=>clientForm(b.dataset.id),client:b=>clientDetail(b.dataset.id),
-  'del-client':b=>armed(b,()=>safe(async()=>{await del('clients',b.dataset.id);closeSheet();toast('Клиент удалён');render()})),
+  'del-client':b=>armed(b,()=>safe(async()=>{const o=clientOf(b.dataset.id);await del('clients',b.dataset.id);if(o)addLog('Удалён клиент: '+o.name);closeSheet();toast('Клиент удалён');render()})),
   'new-exp':()=>expForm(),'new-exp-log':()=>expForm(null,'Доставка по Бишкеку'),'edit-exp':b=>expForm(b.dataset.id),
-  'del-exp':b=>armed(b,()=>safe(async()=>{await del('expenses',b.dataset.id);closeSheet();toast('Расход удалён');render()})),
+  'del-exp':b=>armed(b,()=>safe(async()=>{const o=S.data.expenses.find(x=>x.id===b.dataset.id);await del('expenses',b.dataset.id);if(o)addLog('Удалён расход: '+o.cat+', '+kgs(o.amount));closeSheet();toast('Расход удалён');render()})),
   'set-rate':()=>safe(async()=>{const v=num($('#rt-val').value);if(v<=0)return toast('Укажите курс');await put('rates',{id:today(),date:today(),usdKgs:v,source:'вручную'});toast('Курс записан');render()}),
   'bk-copy':()=>{const t=JSON.stringify({v:1,data:S.data,settings:S.settings}),ta=$('#bk-text');ta.value=t;ta.focus();ta.select();
     (navigator.clipboard?navigator.clipboard.writeText(t).then(()=>toast('Копия скопирована. Вставьте её в Заметки')):Promise.reject()).catch(()=>toast('Выделите текст и скопируйте его вручную'))},
