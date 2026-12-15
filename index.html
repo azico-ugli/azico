@@ -109,6 +109,7 @@ button.row:active{background:#EFDFB5}
 .empty b{display:block;color:#4A1A22;font:700 19px var(--f-serif);margin-bottom:4px}
 .empty .btn{margin-top:14px}
 .loading{padding:60px 0;text-align:center;color:var(--label)}
+.locked #nav,.locked .appbar .icon{display:none}
 .note{background:var(--warn-soft);color:var(--warn);border:1px solid #D9BD7A;border-radius:10px;padding:8px 12px;font-size:13px;margin-bottom:12px}
 .kv{display:grid;grid-template-columns:1fr auto;gap:6px 12px;font-size:14px}
 .kv dt{color:var(--muted)}.kv dd{margin:0;text-align:right;font-weight:600;overflow-wrap:anywhere}
@@ -150,6 +151,10 @@ textarea{min-height:70px;resize:vertical}
 </div>
 <div id="sheet" hidden></div>
 
+<script src="firebase-config.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 <script>
 const $=(s,r=document)=>r.querySelector(s);
 const $$=(s,r=document)=>[...r.querySelectorAll(s)];
@@ -177,44 +182,88 @@ let DB=null;
 const LS='textile-app-v1';
 function lsSave(){try{localStorage.setItem(LS,JSON.stringify({data:S.data,settings:S.settings}))}catch(e){}}
 function lsLoad(){try{const o=JSON.parse(localStorage.getItem(LS));if(o){for(const c of COLS)S.data[c]=o.data?.[c]||[];S.settings={...DEFAULTS,...o.settings}}}catch(e){}}
+const CFG=window.FIREBASE_CONFIG||{};
+const CLOUD_ON=!!(window.firebase&&CFG.apiKey&&CFG.projectId);
+const fire=p=>{if(p&&p.catch)p.catch(e=>console.warn('sync',e))};
+const clean=o=>JSON.parse(JSON.stringify(o));
 async function put(col,obj){
   const id=obj.id||(DB?DB.collection(col).doc().id:uid());
   const rec={...obj,id,ts:obj.ts||Date.now()};
   const arr=S.data[col],i=arr.findIndex(x=>x.id===id);
   if(i>=0)arr[i]=rec;else arr.push(rec);
-  if(DB){const {id:_,...body}=rec;await DB.collection(col).doc(id).set(JSON.parse(JSON.stringify(body)))}else lsSave();
+  if(DB){const {id:_,...body}=rec;fire(DB.collection(col).doc(id).set(clean(body)))}else lsSave();
   return rec;
 }
 async function del(col,id){
   S.data[col]=S.data[col].filter(x=>x.id!==id);
-  if(DB)await DB.collection(col).doc(id).delete();else lsSave();
+  if(DB)fire(DB.collection(col).doc(id).delete());else lsSave();
 }
-async function saveSettings(){if(DB)await DB.doc('settings/main').set({...S.settings});else lsSave()}
-async function boot(){
-  let timer=null;
-  try{
-    const api=window.claude&&window.claude.use?await Promise.race([window.claude.use('db'),new Promise(r=>setTimeout(()=>r(null),8000))]):null;
-    DB=api||null;
-  }catch(e){DB=null}
-  if(!DB){lsLoad();S.ready=true;render();return}
-  S.cloud=true;
-  let pending=COLS.length+1;
-  const done=()=>{if(--pending===0){S.ready=true;clearTimeout(timer);render()}};
-  timer=setTimeout(()=>{if(!S.ready){S.ready=true;S.stale=true;render()}},10000);
+async function saveSettings(){if(DB)fire(DB.doc('settings/main').set(clean(S.settings)));else lsSave()}
+function pushAll(data,settings){
+  if(!DB)return;
+  for(const c of COLS)for(const r of (data[c]||[])){const {id,...body}=r;fire(DB.collection(c).doc(id||DB.collection(c).doc().id).set(clean(body)))}
+  if(settings)fire(DB.doc('settings/main').set(clean(settings)));
+}
+let UNSUBS=[];
+function stopCloud(){UNSUBS.forEach(f=>{try{f()}catch(e){}});UNSUBS=[];DB=null;S.cloud=false;for(const c of COLS)S.data[c]=[]}
+function startCloud(fs,uid){
+  stopCloud();
+  const root=fs.collection('users').doc(uid);
+  DB={collection:c=>root.collection(c),doc:p=>{const [c,d]=p.split('/');return root.collection(c).doc(d)}};
+  S.cloud=true;S.ready=false;S.stale=false;
+  let pending=COLS.length+1,timer=null;
+  const done=()=>{if(--pending===0){S.ready=true;clearTimeout(timer);render();setTimeout(autoRate,500)}};
+  timer=setTimeout(()=>{if(!S.ready){S.ready=true;S.stale=true;render()}},12000);
   for(const col of COLS){
     let first=true;
-    DB.collection(col).onSnapshot(snap=>{
+    UNSUBS.push(DB.collection(col).onSnapshot(snap=>{
       S.data[col]=snap.docs.map(d=>({...d.data(),id:d.id}));
-      if(first&&!snap.metadata.fromCache){first=false;done()}
+      if(first){first=false;done()}
       if(S.ready)render();
-    },()=>{if(first){first=false;S.stale=true;done()}});
+    },()=>{if(first){first=false;S.stale=true;done()}}));
   }
   let f=true;
-  DB.doc('settings/main').onSnapshot(s=>{
-    if(s.exists)S.settings={...DEFAULTS,...s.data()};
-    if(f&&!s.metadata.fromCache){f=false;done()}
+  UNSUBS.push(DB.doc('settings/main').onSnapshot(sn=>{
+    if(sn.exists)S.settings={...DEFAULTS,...sn.data()};
+    if(f){f=false;done()}
     if(S.ready)render();
-  },()=>{if(f){f=false;done()}});
+  },()=>{if(f){f=false;done()}}));
+}
+function bootCloud(){
+  return new Promise(resolve=>{
+    firebase.initializeApp(CFG);
+    const auth=firebase.auth(),fs=firebase.firestore();
+    try{const p=fs.enablePersistence({synchronizeTabs:true});if(p&&p.catch)p.catch(()=>{})}catch(e){}
+    let cur=null;
+    auth.onAuthStateChanged(user=>{
+      if(!user){cur=null;stopCloud();S.user='';S.locked=true;S.ready=true;render();resolve();return}
+      if(cur===user.uid)return;cur=user.uid;
+      S.user=user.email||'';S.locked=false;
+      startCloud(fs,user.uid);resolve();
+    });
+  });
+}
+async function boot(){
+  if(!CLOUD_ON){lsLoad();S.ready=true;render();return}
+  await bootCloud();
+}
+const AUTH_MSG={'auth/invalid-credential':'Неверная почта или пароль','auth/wrong-password':'Неверный пароль','auth/user-not-found':'Такого аккаунта нет. Нажмите «Создать аккаунт»','auth/email-already-in-use':'Эта почта уже зарегистрирована. Нажмите «Войти»','auth/weak-password':'Пароль слишком короткий: нужно не меньше 6 символов','auth/invalid-email':'Почта написана неверно','auth/network-request-failed':'Нет интернета. Для входа нужна сеть','auth/operation-not-allowed':'В Firebase не включён вход по почте и паролю','auth/too-many-requests':'Слишком много попыток. Подождите немного'};
+function lgErr(m){const e=$('#lg-err');if(e){e.textContent=m;e.hidden=!m}}
+async function doAuth(create){
+  const em=($('#lg-email').value||'').trim(),pw=$('#lg-pass').value||'';
+  if(!em||!pw)return lgErr('Введите почту и пароль');
+  lgErr('');
+  try{const a=firebase.auth();if(create)await a.createUserWithEmailAndPassword(em,pw);else await a.signInWithEmailAndPassword(em,pw)}
+  catch(e){lgErr(AUTH_MSG[e&&e.code]||('Ошибка входа: '+((e&&e.code)||e)))}
+}
+function loginView(){
+  return head('Вход','Один аккаунт для iPad и iPhone')+`<div class="stack"><form class="card stack" id="f-login" autocomplete="on">
+    ${fld('Почта','<input id="lg-email" type="email" inputmode="email" autocomplete="username" autocapitalize="none" autocorrect="off">')}
+    ${fld('Пароль, не меньше 6 символов','<input id="lg-pass" type="password" autocomplete="current-password">')}
+    <div id="lg-err" class="note" hidden></div>
+    <button class="btn pri" type="submit">Войти</button>
+    <button class="btn" type="button" data-act="signup">Создать аккаунт</button>
+    <p class="sub" style="margin:0">В первый раз нажмите «Создать аккаунт». На втором устройстве войдите с той же почтой и паролем. Для первого входа нужен интернет, потом программа работает и без него.</p></form></div>`;
 }
 
 /* ---------- calculations ---------- */
@@ -267,7 +316,7 @@ function calc(k){
 function monthKey(offset){const d=new Date();d.setDate(1);d.setMonth(d.getMonth()+offset);return d.getFullYear()+'-'+pad(d.getMonth()+1)}
 function monthName(k){const [y,m]=k.split('-').map(Number);return new Date(y,m-1,1).toLocaleDateString('ru-RU',{month:'long',year:'numeric'})}
 function curRate(){
-  const l=[...S.data.rates].sort((a,b)=>b.date.localeCompare(a.date))[0];
+  const l=[...S.data.rates].sort((a,b)=>b.date.localeCompare(a.date)||((b.source==='вручную')-(a.source==='вручную')))[0];
   return l?{rate:l.usdKgs,date:l.date,source:l.source||''}:{rate:S.settings.rate,date:'',source:'вручную'};
 }
 const dayDiff=d=>Math.round((new Date(today())-new Date(d))/864e5);
@@ -418,6 +467,7 @@ function expensesView(){
 function setupView(){
   const s=S.settings,hasDemo=[...COLS.flatMap(c=>S.data[c])].some(x=>x.demo);
   const cr=curRate();
+  let hasLocal=false;try{const o=JSON.parse(localStorage.getItem(LS));hasLocal=!!o&&COLS.some(c=>((o.data&&o.data[c])||[]).length>0)}catch(e){}
   return head('Настройки','Курс, логистика и аренда')+
   `<div class="stack"><div class="card stack"><h3>Курс доллара</h3><p class="sub" style="margin:0">Сейчас 1 $ = ${cr.rate.toFixed(2)} сом${cr.date?', на '+fdate(cr.date)+(cr.source?' ('+esc(cr.source)+')':''):''}. При открытии программы курс загружается сам, раз в день. Если не загрузился, или нужен другой курс, например обменника, запишите его вручную.</p><div class="f2">${fld('Курс на сегодня, сом','<input id="rt-val" inputmode="decimal" value="'+cr.rate+'">')}<div style="align-self:end"><button class="btn" data-act="set-rate">Записать курс</button></div></div></div><form class="card stack" id="f-set" autocomplete="off">
     ${fld('Аренда склада, сом в месяц','<input id="st-rent" inputmode="numeric" value="'+s.rent+'">')}
@@ -425,7 +475,9 @@ function setupView(){
     ${fld('Аренду считать с месяца','<input id="st-rs" type="month" value="'+esc(s.rentStart||'')+'">')}
     <button class="btn pri" type="submit">Сохранить настройки</button>
   </form>
-  <div class="card stack"><h3>Хранение данных</h3><p class="sub" style="margin:0">Данные хранятся на этом устройстве, в самой программе. На iPhone и iPad они отдельные. Раз в неделю нажимайте «Скопировать копию» и сохраняйте текст в Заметках: так данные не пропадут, если программу удалить.</p>
+  <div class="card stack"><h3>Хранение данных</h3><p class="sub" style="margin:0">${S.cloud?'Данные хранятся в облаке и общие для iPad и iPhone при входе под одной почтой ('+esc(S.user||'')+'). Без интернета записывайте как обычно: данные отправятся, когда появится сеть.':'Данные хранятся на этом устройстве, в самой программе. На iPhone и iPad они отдельные. Раз в неделю нажимайте «Скопировать копию» и сохраняйте текст в Заметках.'}</p>
+    ${S.cloud&&hasLocal?'<button class="btn" data-act="push-local" type="button">Отправить в облако записи, сделанные здесь раньше</button>':''}
+    ${S.cloud?'<button class="btn" data-act="logout" type="button">Выйти из аккаунта</button>':''}
     <div class="f2"><button class="btn" data-act="bk-copy" type="button">Скопировать копию</button><button class="btn" data-act="bk-restore" type="button">Восстановить из копии</button></div>
     <textarea id="bk-text" rows="4" placeholder="Сюда вставьте копию, чтобы восстановить данные" style="width:100%;box-sizing:border-box"></textarea>
     ${hasDemo?`<button class="btn bad" data-act="demo-off">Удалить примеры</button>`:`<button class="btn" data-act="demo">Добавить примеры данных</button>`}</div>
@@ -437,7 +489,9 @@ function render(){
   const view=VIEWS[h]?h:'home';
   nav(view);
   $('#notice').innerHTML=S.stale?'<div class="note">Данные могут быть устаревшими: нет связи с хранилищем.</div>':'';
+  document.body.classList.toggle('locked',!!S.locked);
   if(!S.ready)return;
+  if(S.locked){$('#app').innerHTML=loginView();return}
   const keepQ=$('#cq')?.value;
   $('#app').innerHTML=VIEWS[view]();
   if(keepQ&&$('#cq')){$('#cq').value=keepQ;filterClients()}
@@ -670,13 +724,16 @@ const ACTS={
     let o;try{o=JSON.parse($('#bk-text').value.trim())}catch(e){return toast('Копия не распознана. Вставьте весь текст')}
     if(!o||!o.data)return toast('Это не копия программы');
     for(const c of COLS)S.data[c]=Array.isArray(o.data[c])?o.data[c]:[];
-    S.settings={...DEFAULTS,...o.settings};lsSave();toast('Данные восстановлены');render()})),
+    S.settings={...DEFAULTS,...o.settings};if(DB)pushAll(S.data,S.settings);else lsSave();toast('Данные восстановлены');render()})),
+  signup:()=>doAuth(true),
+  logout:()=>{try{firebase.auth().signOut()}catch(e){}},
+  'push-local':()=>{try{const o=JSON.parse(localStorage.getItem(LS));if(!o)return toast('Старых записей нет');pushAll(o.data||{},o.settings);toast('Старые записи отправлены в облако')}catch(e){toast('Не удалось прочитать старые записи')}},
   demo:()=>demo(),'demo-off':b=>armed(b,demoOff)
 };
 document.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(b&&ACTS[b.dataset.act])ACTS[b.dataset.act](b,e)});
 document.addEventListener('submit',e=>{
   e.preventDefault();const f=e.target;
-  ({'f-buy':saveBuy,'f-sale':saveSale,'f-pay':savePay,'f-client':saveClient,'f-exp':saveExp,'f-set':saveSet}[f.id]||(()=>{}))(f);
+  ({'f-login':()=>doAuth(false),'f-buy':saveBuy,'f-sale':saveSale,'f-pay':savePay,'f-client':saveClient,'f-exp':saveExp,'f-set':saveSet}[f.id]||(()=>{}))(f);
 });
 document.addEventListener('input',e=>{
   const f=e.target.closest('form');if(!f)return;
@@ -702,9 +759,12 @@ async function saveSet(){
   await safe(async()=>{await saveSettings();toast('Настройки сохранены');render()});
 }
 window.addEventListener('hashchange',()=>{closeSheet();render();window.scrollTo(0,0)});
+let arBusy=false;
 async function autoRate(){
+  if(arBusy||S.locked)return;arBusy=true;
   try{
-    if(S.data.rates.some(r=>r.date===today()))return;
+    for(let i=0;i<40&&!S.ready;i++)await new Promise(r=>setTimeout(r,300));
+    if(!S.ready||S.locked||S.data.rates.some(r=>r.date===today()))return;
     let v=0,src='';
     try{
       const r=await fetch('https://www.nbkr.kg/XML/daily.xml',{cache:'no-store'});
@@ -715,8 +775,8 @@ async function autoRate(){
     if(!(v>0)){
       try{const r=await fetch('https://open.er-api.com/v6/latest/USD');const j=await r.json();v=Number(j.rates&&j.rates.KGS)||0;if(v>0)src='рыночный'}catch(e){}
     }
-    if(v>0){await put('rates',{id:today(),date:today(),usdKgs:Math.round(v*100)/100,source:src});render()}
-  }catch(e){}
+    if(v>0){await put('rates',{id:'a'+today(),date:today(),usdKgs:Math.round(v*100)/100,source:src});render()}
+  }catch(e){}finally{arBusy=false}
 }
 if('serviceWorker' in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
 render();boot().then(autoRate);
